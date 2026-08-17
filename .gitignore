@@ -1,0 +1,29 @@
+# Virtual environment
+venv_chatbot/
+venv/
+.venv/
+
+# Python cache
+__pycache__/
+*.pyc
+*.pyo
+
+# Large binary files
+embeddings_cache.npy
+*.npy
+
+# Data files (too large for GitHub — add instructions in README)
+koha_books_export.csv
+datatofeedmodel.csv
+
+# IDE
+.vscode/
+.idea/
+*.swp
+
+# OS
+Thumbs.db
+.DS_Store
+
+# Gemini
+.agents/
