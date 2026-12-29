@@ -62,6 +62,38 @@ ITEM_TYPE_MAP = {
 _NULL_VALUES = {'\\N', '', 'nan', 'NaN', 'None'}
 
 
+_ROMAN = r'(?:[ivxlcdm]+\s*[,;.\-]?\s*)?'
+_PAGES_LABELLED = re.compile(_ROMAN + r'(\d+)\s*(?:pages|page|pg|pp|ps|p)\b', re.I)
+_PAGES_ROMAN    = re.compile(r'[ivxlcdm]+\s*[,;.\-]?\s*(\d+)\.?', re.I)
+_PAGES_BARE     = re.compile(r'(\d+)\.?')
+_PAGES_ONLINE   = re.compile(r'online resource\s*\(' + _ROMAN + r'(\d+)\s*p', re.I)
+
+
+def _page_count(text):
+    """Page count from one catalog cell, or None if it isn't clearly one."""
+    if not isinstance(text, str):
+        return None
+    text = text.strip()
+    if re.search(r'\(\s*v(?:ol)?\s*[.\d]', text, re.I):          # "792p. (v.1); 928p. (v.2)"
+        return None
+    m = _PAGES_ONLINE.search(text) or _PAGES_LABELLED.match(text) or _PAGES_ROMAN.fullmatch(text)
+    if not m:
+        m = _PAGES_BARE.fullmatch(text)
+        # Unlabelled numbers in this range are mostly publication years
+        if m and 1800 <= int(m.group(1)) <= 2030:
+            return None
+    if not m:
+        return None
+    n = int(m.group(1))
+    return n if 10 <= n <= 5000 else None
+
+
+def parse_pages(illustration, pages):
+    """The export keeps most page counts in Illustration; Pages is the fallback."""
+    n = _page_count(illustration)
+    return n if n is not None else _page_count(pages)
+
+
 def load_catalog():
     """Load main CSV + summaries, deduplicate, return list[dict]."""
     print(f'{Fore.CYAN}Loading catalog ...{Style.RESET_ALL}', end=' ', flush=True)
@@ -100,6 +132,9 @@ def load_catalog():
             if pd.notna(t) and pd.notna(s) and str(s).strip() != 'NO USABLE SUMMARY FOUND':
                 summaries[str(t).strip().lower()] = str(s).strip()
 
+    # itertuples() can't expose column names containing spaces
+    df.rename(columns={'Publication Place': 'Place'}, inplace=True)
+
     # Build records list
     records = []
     for i, row in enumerate(df.itertuples(index=False)):
@@ -112,13 +147,10 @@ def load_catalog():
             'isbn':      row.ISBN if pd.notna(row.ISBN) else None,
             'publisher': row.Publisher if pd.notna(row.Publisher) else None,
             'type':      row.ItemTypeLabel if pd.notna(row.ItemTypeLabel) else None,
-            'pages':     row.Pages if pd.notna(row.Pages) else None,
-            'place':     getattr(row, 'Publication Place', None),
+            'pages':     parse_pages(row.Illustration, row.Pages),
+            'place':     row.Place if pd.notna(row.Place) else None,
             'summary':   summary,
         })
-        # Handle Publication Place which may have a space in column name
-        if records[-1]['place'] is not None and pd.isna(records[-1]['place']):
-            records[-1]['place'] = None
 
     elapsed = time.time() - t0
     print(f'{Fore.GREEN}{len(records):,} unique records{Style.RESET_ALL} '
@@ -166,6 +198,13 @@ class SearchIndex:
     # Field boost weights
     TITLE_BOOST  = 2.0
     AUTHOR_BOOST = 1.5
+
+    # Typo detection. The catalog itself contains misspellings, so a word being
+    # in the vocabulary doesn't prove it is correct: a rare word is treated as a
+    # typo when a word one edit away is far more common.
+    TYPO_MAX_DF    = 20    # words in more documents than this are trusted
+    TYPO_DF_RATIO  = 50    # how much more common the neighbour must be
+    TYPO_MIN_LEN   = 4     # shorter words have too many neighbours
 
     def __init__(self, records):
         t0 = time.time()
@@ -249,20 +288,23 @@ class SearchIndex:
 
         # Sort vocabulary list for efficient iteration
         self.vocab_list = sorted(self.vocab)
+        self._typo_cache = {}
 
         elapsed = time.time() - t0
         print(f'{Fore.GREEN}{len(self.vocab):,} unique tokens{Style.RESET_ALL} '
               f'(avgdl={self.avgdl:.1f}) [{elapsed:.1f}s]')
 
     # ── BM25 scoring for a single (query_token, document) pair ────
-    def _bm25_term_score(self, term, rid, field='all'):
+    def _bm25_term_score(self, term, rid, idf_val=None):
         """
         Compute BM25 score for a single term in a single document.
 
         Uses field-specific term frequency with boost weighting.
+        `idf_val` overrides the term's own IDF (used for misspellings).
         """
         # Get IDF (default 0 for unknown terms)
-        idf_val = self.idf.get(term, 0.0)
+        if idf_val is None:
+            idf_val = self.idf.get(term, 0.0)
         if idf_val <= 0:
             return 0.0
 
@@ -306,12 +348,32 @@ class SearchIndex:
             prev_row = curr_row
         return prev_row[-1]
 
+    # ── Typo detection ────────────────────────────────────────────
+    def _typo_neighbours(self, word):
+        """
+        If `word` looks misspelled, return {vocab word: document frequency}
+        for the words one edit away; otherwise return an empty dict.
+        """
+        own_df = self.df.get(word, 0)
+        if own_df > self.TYPO_MAX_DF or len(word) < self.TYPO_MIN_LEN:
+            return {}
+        if word not in self._typo_cache:
+            near = {v: self.df[v] for v in self.vocab_list
+                    if abs(len(v) - len(word)) <= 1 and v != word
+                    and self._levenshtein(word, v) <= 1}
+            if near and max(near.values()) < self.TYPO_DF_RATIO * own_df:
+                near = {}       # rare but probably genuine (e.g. a surname)
+            self._typo_cache[word] = near
+        return self._typo_cache[word]
+
     # ── Spell correction (frequency-weighted) ─────────────────────
     def spell_correct(self, word, max_dist=2):
         """Return closest vocabulary word (preferring common words), or None."""
         word = word.lower()
         if word in self.vocab:
-            return None          # already correct
+            # Usually correct, unless it is a misspelling within the catalog
+            near = self._typo_neighbours(word)
+            return max(near, key=near.get) if near else None
 
         # Use difflib for fast, high-quality candidates (cutoff=0.6)
         candidates = difflib.get_close_matches(word, self.vocab_list, n=10, cutoff=0.6)
@@ -355,44 +417,42 @@ class SearchIndex:
                       (tf_boosted + k1 × (1 - b + b × |D|/avgdl))
 
         Field boosts: title=2.0×, author=1.5×, other=1.0×
-        Fuzzy: also check Levenshtein ≤ 1 neighbours.
+        Fuzzy: misspelled words also match their Levenshtein ≤ 1 neighbours,
+        weighted by how common each neighbour is.
         """
         query_tokens = _tokenize(query)
         if not query_tokens:
             return []
 
-        # Collect candidate ids from inverted index (exact + fuzzy)
-        token_to_ids = {}
+        # Score every document containing a query word (or, for misspelled
+        # words, a neighbour). A document's score for one query word is that
+        # of its best-matching variant.
+        totals = defaultdict(float)
         for qt in query_tokens:
-            ids = set(self.inv_idx.get(qt, set()))
-            # Fuzzy expansion: find tokens within edit distance 1
-            for vt in self.vocab_list:
-                if abs(len(vt) - len(qt)) > 1:
-                    continue
-                if vt == qt:
-                    continue
-                if self._levenshtein(qt, vt) <= 1:
-                    ids |= self.inv_idx.get(vt, set())
-            token_to_ids[qt] = ids
+            variants = {qt: 1.0}
+            idf_val = None
+            near = self._typo_neighbours(qt)
+            if near:
+                # Use the likely intended word's IDF for all variants, so rare
+                # misspellings don't outrank it
+                best = max(near, key=near.get)
+                idf_val = self.idf[best]
+                variants.update({v: n / near[best] for v, n in near.items()})
 
-        # Union all candidates
-        all_ids = set()
-        for ids in token_to_ids.values():
-            all_ids |= ids
+            term_scores = {}
+            for term, weight in variants.items():
+                for rid in self.inv_idx.get(term, ()):
+                    sc = weight * self._bm25_term_score(term, rid, idf_val)
+                    if sc > term_scores.get(rid, 0.0):
+                        term_scores[rid] = sc
+            for rid, sc in term_scores.items():
+                totals[rid] += sc
 
-        if not all_ids:
+        if not totals:
             return []
 
-        # BM25 score each candidate
-        scores = []
-        for rid in all_ids:
-            score = 0.0
-            for qt in query_tokens:
-                if rid in token_to_ids[qt]:
-                    score += self._bm25_term_score(qt, rid)
-            scores.append((rid, score))
-
-        scores.sort(key=lambda x: -x[1])
+        scores = list(totals.items())
+        scores.sort(key=lambda x: (-x[1], x[0]))
         # Normalize scores to [0, 1] and attach to records
         max_score = scores[0][1] if scores else 1.0
         results = []
@@ -1676,7 +1736,8 @@ def show_page(results, page, total, label='Results', show_sim=False):
 
 class Conversation:
     """Tracks context for multi-turn interaction."""
-    def __init__(self):
+    def __init__(self, profile=None):
+        self.profile = profile      # UserProfile told which books were shown
         self.reset()
 
     def reset(self):
@@ -1699,6 +1760,9 @@ class Conversation:
     def show_current_page(self):
         show_page(self.last_results, self.page, len(self.last_results),
                   self.label, self.show_sim)
+        if self.profile is not None:
+            start = self.page * PAGE_SIZE
+            self.profile.add_seen_books(self.last_results[start:start + PAGE_SIZE])
 
     def next_page(self):
         max_page = math.ceil(len(self.last_results) / PAGE_SIZE) - 1
@@ -1745,6 +1809,8 @@ def print_help():
     recommend on <topic>      Semantic recommendation (uses AI embeddings)
     suggest books for <topic> Find books related to a concept/topic
     similar to <book title>   Find books with similar content
+    recommend for me          Suggestions based on this session's searches
+    my profile                Show your searches and interests
 
   {Fore.GREEN}Navigation:{Style.RESET_ALL}
     more                      Show next page of results
@@ -1781,6 +1847,18 @@ def print_stats(records):
         print(f'    {p:40s} {c:>6,}')
 
 
+def connect_planner(records):
+    """The small model that turns full questions into query plans (query_distillation/), or None if not set up."""
+    folder = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'query_distillation')
+    if folder not in sys.path:
+        sys.path.append(folder)
+    try:
+        from answerer import connect
+    except ImportError:
+        return None
+    return connect(records)
+
+
 def main():
     colorama_init()
     print_banner()
@@ -1799,7 +1877,23 @@ def main():
     # ── Persona-based recommendation ─────────────────────────────
     persona_rec = PersonaRecommender(sem_rec)
     user_profile = UserProfile()
-    ctx         = Conversation()
+    ctx         = Conversation(user_profile)
+
+    def remember_interest(topic):
+        """Add a successful topic search to the user's profile."""
+        vec = None
+        if sem_rec.ready:
+            vec = sem_rec.model.encode([topic], normalize_embeddings=True)[0]
+        user_profile.add_query(topic, vec)
+
+    def hint_spelling(query):
+        """Suggest a corrected query alongside results, if it looks misspelled."""
+        suggestion = idx.suggest_query(query)
+        if suggestion and _tokenize(suggestion) != _tokenize(query):
+            print(f'  {Fore.CYAN}Did you mean: {Fore.WHITE}{Style.BRIGHT}'
+                  f'"{suggestion}"{Style.RESET_ALL}{Fore.CYAN}?{Style.RESET_ALL}')
+
+    planner = connect_planner(records)
 
     print(f'\n  {Fore.GREEN}{Style.BRIGHT}Ready!{Style.RESET_ALL} '
           f'Search across {len(records):,} books. '
@@ -1807,6 +1901,9 @@ def main():
     if persona_rec.ready:
         print(f'  {Fore.MAGENTA}📊 Persona engine active — '
               f'search a few topics, then type "recommend for me"{Style.RESET_ALL}')
+    if planner:
+        print(f'  {Fore.MAGENTA}🧠 Question model active — '
+              f'try "How many books on heat transfer are from Springer?"{Style.RESET_ALL}')
     print()
 
     # ── REPL ─────────────────────────────────────────────────────
@@ -1821,6 +1918,19 @@ def main():
             continue
 
         intent, data = classify(user_input)
+
+        # ── Full questions go to the small model; None = handle as before ──
+        reply = planner.answer(user_input) if planner else None
+        if reply and reply.search:
+            intent, data = 'SEARCH_BOOK', reply.search
+        elif reply and reply.author:
+            intent, data = 'SEARCH_AUTHOR', reply.author
+        elif reply:
+            print(f'\n  {Fore.GREEN}{reply.text}{Style.RESET_ALL}')
+            if reply.results:
+                ctx.store(reply.results, query=user_input, label='Results')
+                ctx.show_current_page()
+            continue
 
         # ── QUIT ─────────────────────────────────────────────────
         if intent == 'QUIT':
@@ -1943,6 +2053,23 @@ def main():
                     else:
                         print(f'\n  {Fore.YELLOW}No books found for author "{author}".{Style.RESET_ALL}')
 
+        # ── PERSONA RECOMMENDATIONS ──
+        elif intent == 'RECOMMEND_PERSONA':
+            results, err = persona_rec.recommend(user_profile, top_k=20)
+            if err:
+                print(f'\n  {Fore.YELLOW}{err}{Style.RESET_ALL}')
+            elif results:
+                ctx.store(results, label='Recommended for you', show_sim=True)
+                ctx.show_current_page()
+            else:
+                print(f'\n  {Fore.YELLOW}No new recommendations left.{Style.RESET_ALL}')
+
+        # ── MY PROFILE ──
+        elif intent == 'MY_PROFILE':
+            print(f'\n  {Fore.CYAN}{Style.BRIGHT}Your profile{Style.RESET_ALL}')
+            for line in user_profile.get_summary().splitlines():
+                print(f'    {line}')
+
         # ── RECOMMEND BY QUERY (semantic) ─────────────────────────
         elif intent == 'RECOMMEND_QUERY':
             query = data or ''
@@ -1954,6 +2081,7 @@ def main():
                 if err:
                     print(f'\n  {Fore.YELLOW}{err}{Style.RESET_ALL}')
                 elif results:
+                    remember_interest(query)
                     ctx.store(results, label=f'Recommended for: {query}', show_sim=True)
                     ctx.show_current_page()
                 else:
@@ -1985,6 +2113,7 @@ def main():
                 if err:
                     print(f'\n  {Fore.YELLOW}{err}{Style.RESET_ALL}')
                 elif results:
+                    remember_interest(title)
                     ctx.store(results, label=f'Similar to: {title}', show_sim=True)
                     ctx.show_current_page()
                 else:
@@ -2015,8 +2144,10 @@ def main():
             results = hybrid.search(query)
 
             if results:
+                remember_interest(query)
                 ctx.store(results, query=query, label=f'Search: {query}')
                 ctx.show_current_page()
+                hint_spelling(query)
             else:
                 # ── Spell correction ─────────────────────────────
                 suggestion = idx.suggest_query(query)
@@ -2031,6 +2162,7 @@ def main():
                     if ans in ('y', 'yes'):
                         results = hybrid.search(suggestion)
                         if results:
+                            remember_interest(suggestion)
                             ctx.store(results, query=suggestion, label=f'Search: {suggestion}')
                             ctx.show_current_page()
                         else:
