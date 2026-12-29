@@ -9,8 +9,13 @@ User Query
     │
     ▼
 ┌──────────────────────┐
-│  Intent Classifier    │  15-class regex classifier
-│  (15 intents)         │
+│  Question Model       │  fine-tuned Phi-3.5-mini writes a query plan, code runs it
+│  (optional, Ollama)   │  exact answers: counts, page limits, "not from X", "same author as X"
+└──────────┬───────────┘
+           │ commands, plain topics, or no plan
+           ▼
+┌──────────────────────┐
+│  Intent Classifier    │  regex classifier
 └──────────┬───────────┘
            │
     ┌──────┴──────┐
@@ -46,6 +51,12 @@ User Query
 - **Cross-Encoder Re-ranking** using `ms-marco-MiniLM-L-6-v2` for Stage-2 precision
 - **Embedding-Based Query Expansion** (top-5000 vocab, cosine ≥ 0.3)
 
+### Question Model (`query_distillation/`)
+- Phi-3.5-mini fine-tuned on 872 checked solutions from Qwen2.5-7B (step-by-step distillation)
+- 95.1% exact answers on 264 held-out questions, against 68.9% for the same model untrained and 92.0% for the teacher
+- Runs locally in Ollama; without it, the chatbot uses the regex classifier alone
+- Results, limits and setup: [query_distillation/README.md](query_distillation/README.md)
+
 ### Persona-Based Recommendation (Netflix-style)
 - Session-based user profiling with exponential recency decay (half-life=5)
 - Aggregated interest vector from user's query embedding history
@@ -68,11 +79,13 @@ User Query
 
 | Strategy | P@5 | NDCG@10 | MRR |
 |----------|-----|---------|-----|
-| BM25 Only | 0.933 | 0.972 | 0.967 |
+| BM25 Only | 0.960 | 0.970 | 0.956 |
 | Dense Embeddings Only | 0.907 | 0.958 | 0.933 |
-| Hybrid (BM25+Dense+RRF) | 0.933 | 0.968 | 0.933 |
-| Hybrid + Query Expansion | 0.773 | 0.892 | 0.847 |
+| Hybrid (BM25+Dense+RRF) | 0.920 | 0.961 | 0.922 |
+| Hybrid + Query Expansion | 0.733 | 0.884 | 0.844 |
 | **Full Pipeline** | **0.987** | **0.995** | **1.000** |
+
+Averaged over 15 topic queries. A result counts as relevant if it contains the topic's keywords, which favours keyword search.
 
 ## Setup
 
@@ -97,7 +110,7 @@ The embeddings cache (`embeddings_cache.npy`) is auto-generated on first run.
 ## Usage
 
 ```bash
-# Run the rule-based chatbot
+# Run the chatbot
 python library_chatbot.py
 
 # Run the LangGraph agent
@@ -107,7 +120,11 @@ python agent.py
 python ablation_study.py
 
 # Run tests
-python -m pytest test_chatbot.py test_agent.py test_semantic.py -v
+python test_chatbot.py
+python test_agent.py
+python test_semantic.py
+python -m unittest test_fixes
+cd query_distillation && python -m unittest discover
 ```
 
 ### Example Commands
@@ -119,6 +136,7 @@ python -m pytest test_chatbot.py test_agent.py test_semantic.py -v
 ▶ my profile                          # View interest profile
 ▶ similar to Introduction to Algorithms
 ▶ filter journals                     # Faceted filtering
+▶ How many books on heat transfer are from Springer?      # Needs the question model
 ▶ evaluate                            # Run IR benchmark
 ▶ more                                # Next page
 ```
@@ -128,12 +146,14 @@ python -m pytest test_chatbot.py test_agent.py test_semantic.py -v
 ```
 ├── library_chatbot.py     # Core: search index, BM25, hybrid retriever,
 │                          #   persona recommender, cross-encoder, intent
-│                          #   classifier, REPL chatbot (2048 lines)
-├── agent.py               # LangGraph state-machine agent (650 lines)
+│                          #   classifier, REPL chatbot
+├── agent.py               # LangGraph state-machine agent
+├── query_distillation/    # Question model: chatbot link and training notebooks
 ├── ablation_study.py      # 5-strategy IR benchmark comparison
 ├── test_chatbot.py        # Unit tests for search & intent classification
 ├── test_agent.py          # Unit tests for LangGraph agent
 ├── test_semantic.py       # Unit tests for semantic recommender
+├── test_fixes.py          # Unit tests for typos, places and recommendations
 ├── requirements.txt       # Python dependencies
 └── README.md              # This file
 ```
@@ -146,6 +166,7 @@ python -m pytest test_chatbot.py test_agent.py test_semantic.py -v
 | Dense Retrieval | sentence-transformers / all-MiniLM-L6-v2 |
 | Re-ranking | cross-encoder / ms-marco-MiniLM-L-6-v2 |
 | Recommendations | TF-IDF + Cosine Similarity, Persona Embeddings |
+| Question Model | Phi-3.5-mini + LoRA, GGUF 4-bit, Ollama |
 | Agent Framework | LangGraph (LangChain) |
 | NLP | Regex intent classifier, Levenshtein distance |
 | Data | Pandas, NumPy, scikit-learn |

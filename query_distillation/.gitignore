@@ -1,0 +1,4 @@
+# Model weights and logs
+*.gguf
+*_lora/
+*.log

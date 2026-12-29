@@ -40,7 +40,7 @@ from colorama import Fore, Style
 from library_chatbot import (
     SearchIndex, RecommendationEngine, RetrievalEvaluator,
     SemanticRecommender, HybridRetriever, CrossEncoderReranker, QueryExpander,
-    load_catalog, classify as regex_classify, _extract_type_name,
+    load_catalog, classify as regex_classify, _extract_type_name, connect_planner,
     _tokenize, BENCHMARK_QUERIES
 )
 
@@ -88,11 +88,12 @@ class LibraryAgent:
     LLM engine, and conversation state.
     """
 
-    def __init__(self, search_index, rec_engine, records, hybrid_retriever=None):
+    def __init__(self, search_index, rec_engine, records, hybrid_retriever=None, planner=None):
         self.idx = search_index
         self.rec_eng = rec_engine
         self.records = records
         self.hybrid = hybrid_retriever
+        self.planner = planner      # small model: question -> query plan (None = regex only)
         self.graph = self._build_graph()
 
         # Persistent conversation memory
@@ -102,8 +103,27 @@ class LibraryAgent:
 
     # ── Node: Classify Intent ─────────────────────────────────────
     def classify_intent(self, state: ChatState) -> ChatState:
-        """Classify user intent using regex."""
+        """Full questions go to the small model, everything else (and any failure) to the regex."""
         user_input = state['user_input']
+
+        reply = self.planner.answer(user_input) if self.planner else None
+        if reply and reply.search:
+            return {**state, 'intent': 'search', 'query': reply.search, 'filters': {}}
+        if reply and reply.author:
+            return {**state, 'intent': 'search_author', 'query': reply.author, 'filters': {}}
+        if reply:
+            if reply.results:
+                self._last_results, self._last_query, self._page_offset = reply.results, user_input, 0
+            return {
+                **state,
+                'intent': 'answer',
+                'query': user_input,
+                'filters': reply.plan,
+                'search_results': reply.results,
+                'total_results': len(reply.results),
+                'page_offset': 0,
+                'response': reply.text,
+            }
 
         # Fallback to regex classification
         intent, data = regex_classify(user_input)
@@ -379,6 +399,8 @@ class LibraryAgent:
         current_page = (page // PAGE_SIZE) + 1
 
         lines = [f"Showing {start+1}-{end} of {len(results)} results (page {current_page}/{total_pages}):\n"]
+        if intent == 'answer':
+            lines.insert(0, state['response'])
         for i in range(start, end):
             r = results[i]
             line = f"  [{i+1}] {r['title']}"
@@ -484,6 +506,8 @@ class LibraryAgent:
 
         if intent in ('search',):
             return 'search_books'
+        elif intent == 'answer':
+            return 'respond'            # the plan has already been run
         elif intent == 'search_author':
             return 'search_author'
         elif intent == 'search_isbn':
@@ -531,6 +555,7 @@ class LibraryAgent:
                 "filter": "filter",
                 "show_more": "show_more",
                 "static": "static",
+                "respond": "respond",
             }
         )
 
@@ -604,7 +629,8 @@ def main():
     hybrid = HybridRetriever(idx, sem_rec, ce_reranker, q_expander)
 
     # Build agent
-    agent = LibraryAgent(idx, rec_eng, records, hybrid_retriever=hybrid)
+    agent = LibraryAgent(idx, rec_eng, records, hybrid_retriever=hybrid,
+                         planner=connect_planner(records))
 
     print(f"  {Fore.GREEN}{Style.BRIGHT}Ready!{Style.RESET_ALL} "
           f"Pipeline: {Fore.CYAN}{hybrid.mode}{Style.RESET_ALL}  |  "
